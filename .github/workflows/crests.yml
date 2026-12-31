@@ -1,0 +1,68 @@
+name: crests
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: crests
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet pillow
+      - name: build small crests
+        env:
+          APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
+        run: |
+          python3 - <<'PY'
+          import json,os,io,hashlib,urllib.request,datetime
+          from PIL import Image
+          API='https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_team_club?select=crest&limit=5000'
+          urls=set()
+          try:
+              req=urllib.request.Request(API,headers={'apikey':os.environ['APIKEY'],'accept':'application/json'})
+              for row in json.loads(urllib.request.urlopen(req,timeout=60).read()):
+                  c=(row.get('crest') or '').strip()
+                  if c.startswith('http'): urls.add(c)
+              print('table crests',len(urls))
+          except Exception as e:
+              print('table read failed',e)
+          try:
+              b=json.load(open('board.json'))
+              for r in b.get('rows',[]):
+                  for k in ('home_logo','away_logo'):
+                      u=(r.get(k) or '').strip()
+                      if u.startswith('http'): urls.add(u)
+          except Exception as e:
+              print('board read failed',e)
+          os.makedirs('crest-small',exist_ok=True)
+          man={}
+          for u in sorted(urls):
+              n=hashlib.sha1(u.encode()).hexdigest()[:12]+'.webp'
+              p='crest-small/'+n
+              man[u]=p
+              if os.path.exists(p): continue
+              try:
+                  rq=urllib.request.Request(u,headers={'User-Agent':'Mozilla/5.0 (matchiq crests)'})
+                  raw=urllib.request.urlopen(rq,timeout=30).read()
+                  im=Image.open(io.BytesIO(raw)).convert('RGBA')
+                  im.thumbnail((48,48),Image.LANCZOS)
+                  c=Image.new('RGBA',(48,48),(0,0,0,0))
+                  c.paste(im,((48-im.width)//2,(48-im.height)//2),im)
+                  c.save(p,'WEBP',quality=80,method=6)
+              except Exception as e:
+                  print('skip',u,e)
+                  man.pop(u,None)
+          now=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+          json.dump({'schema':1,'generated_at':now,'count':len(man),'hash':'sha1(url)[:12]+.webp','map':man},
+                    open('crest-small/manifest.json','w'),ensure_ascii=False,separators=(',',':'))
+          print('variants',len(man),'files',len(os.listdir('crest-small')))
+          PY
+      - run: |
+          git config user.name crests
+          git config user.email actions@users.noreply.github.com
+          git add crest-small
+          git diff --cached --quiet && exit 0
+          git commit -m "crest-small $(date -u +%FT%TZ)"
+          git push

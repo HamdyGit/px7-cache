@@ -34,8 +34,23 @@ rows = list(merged.values())
 if not rows:
     raise SystemExit('empty read, snapshot untouched')
 
+# never overwrite a snapshot that is not older than the one we are about to write
+now_dt = datetime.datetime.now(datetime.timezone.utc)
+try:
+    prev = json.load(open('board.json')).get('generated_at')
+except Exception:
+    prev = None
+if prev:
+    try:
+        prev_dt = datetime.datetime.fromisoformat(str(prev).replace('Z', '+00:00'))
+    except Exception:
+        prev_dt = None
+    if prev_dt is not None and prev_dt >= now_dt:
+        print('skip: published snapshot', prev, 'is not older than this run')
+        raise SystemExit(0)
+
 payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
-now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+now = now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
 snap = {
     'schema': 1,
     'generated_at': now,

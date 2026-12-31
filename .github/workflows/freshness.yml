@@ -1,0 +1,17 @@
+name: freshness
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: freshness
+jobs:
+  f:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: fail if board.json is older than 15 minutes
+        run: |
+          python3 -c "import json,datetime;s=json.load(open('board.json'));g=str(s['generated_at']).replace('Z','+00:00');a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(g)).total_seconds()/60;print('age_minutes',round(a,1));raise SystemExit(0 if a<=15 else 1)"

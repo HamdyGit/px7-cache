@@ -10,6 +10,13 @@ permissions:
 concurrency: publish
 jobs:
   p:
+    # DISABLED 2027-01-01 20:21 EET. board.json has ONE writer now: the SQL job that reads
+    # miq_board_best. Two writers with different sources were fighting over the same file:
+    # the SQL job wrote 381 rows (best), this workflow wrote 393 (miq_board_live, which still
+    # carries 57 duplicate pairs), and the file flipped between them every few minutes, so a
+    # reader could see 12 matches fewer or more depending on the moment.
+    # To re-enable: delete the next line and make sure nothing else writes board.json.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

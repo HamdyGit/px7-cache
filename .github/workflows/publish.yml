@@ -1,12 +1,9 @@
 name: publish
 on:
-  # GitHub's own scheduler is the floor: it runs even when Supabase is down, which is the
-  # case this mirror exists for. 5 minutes is the shortest interval GitHub Actions allows;
-  # anything faster has to come from an external dispatcher, and a dispatcher that lives in
-  # Supabase cannot be relied on during a Supabase outage. The external dispatcher still
-  # fires too; concurrency below serialises them.
-  schedule:
-    - cron: "*/5 * * * *"
+  # No schedule: here on purpose. Measured 2027-01-01 11:05-12:15Z: GitHub's own scheduler
+  # fired 0 of the 14 slots due for a */5 cron on this repo, and the older */30 produced 16
+  # runs in its whole history. A cron that does not fire is worse than none - it reads as a
+  # floor that is not there. Publishing is triggered by workflow_dispatch from outside.
   workflow_dispatch:
 permissions:
   contents: write

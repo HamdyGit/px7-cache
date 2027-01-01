@@ -32,14 +32,14 @@ jobs:
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
           MIQ_READ_TIMEOUT: "25"
-      # Guard 1, and it runs BEFORE the push: a wrong file must never reach the app, even
-      # for one cycle. It compares the file we just built against miq_board_live on the
-      # fields a user sees (taken_at / mv_row / updated_at / score_updated_at are
-      # bookkeeping). A diff means either live moved in the last seconds or the merge is
-      # wrong; one retry absorbs the first case, a second diff is a real defect and the run
-      # fails with nothing committed. Exit 2 (could not read live) does not block: the read
-      # path already succeeded in the build step, so a second failure here is a read fault,
-      # not evidence of a bad file.
+      # Guard 1 runs BEFORE the push, so a wrong file does not reach the app even for one
+      # cycle. It compares the file we just built against miq_board_live on the fields a
+      # user sees (taken_at / mv_row / updated_at / score_updated_at are bookkeeping).
+      #
+      # A diff is not a reason to leave the mirror frozen. On a diff: retry once after 15s,
+      # then rebuild from scratch once and check again. If it still differs the file is
+      # published anyway and the run is marked failed at the end, because a frozen mirror is
+      # worse than a slightly-off one - the app shows the file's own timestamp either way.
       - name: content matches live
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
@@ -53,19 +53,26 @@ jobs:
             if [ "$code" -ne 1 ]; then break; fi
             sleep 15
           done
+          if [ "$code" -eq 1 ]; then
+            echo "mismatch after two checks - rebuilding once before the push"
+            python3 publish.py
+            out=$(python3 publish.py --check 2>&1); code=$?
+            echo "check after rebuild exit=$code"; echo "$out"
+          fi
           if [ "$code" -eq 0 ]; then
             echo "state=ok"
             echo "content=matches_live" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [ "$code" -ne 1 ]; then
-            echo "state=unverified reason=could_not_read_live"
-            echo "content=unverified (did not block the publish)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -eq 1 ]; then
+            echo "state=mismatch_publish_anyway"
+            echo "content=MISMATCH after a rebuild - publishing anyway, run marked failed" >> "$GITHUB_STEP_SUMMARY"
+            touch .mismatch
             exit 0
           fi
-          echo "FAILED: board.json does not match miq_board_live - nothing was pushed"
-          echo "content=MISMATCH - publish blocked" >> "$GITHUB_STEP_SUMMARY"
-          exit 1
+          echo "state=unverified reason=could_not_read_live"
+          echo "content=unverified (read fault, did not block the publish)" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
       - name: commit and push
         run: |
           git config user.name board
@@ -94,10 +101,17 @@ jobs:
           g = datetime.datetime.fromisoformat(str(s["generated_at"]).replace("Z", "+00:00"))
           age = (datetime.datetime.now(datetime.timezone.utc) - g).total_seconds() / 60
           print(f"board_age_minutes={age:.1f} generated_at={s['generated_at']} rows={s.get('row_count')}")
-          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(
-              f"age_minutes={age:.1f} rows={s.get('row_count')} generated_at={s['generated_at']}
-")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              print(f"age_minutes={age:.1f} rows={s.get('row_count')}", file=fh)
           if age > 15:
               print("FAILED: board.json is stale - older than 15 minutes")
               sys.exit(1)
           EOF
+      # The mismatch flag set above is only turned into a failure here, after the push, so
+      # the run is visibly red without the mirror staying frozen.
+      - name: fail if the content still does not match live
+        run: |
+          if [ -f .mismatch ]; then
+            echo "FAILED: board.json was published but does not match miq_board_live"
+            exit 1
+          fi

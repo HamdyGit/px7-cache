@@ -28,6 +28,9 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 API = "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live"
+# One longer read beats several short retries: the expensive case is the hot window,
+# where the board query itself is slow. The workflow sets this.
+READ_TIMEOUT = int(os.environ.get("MIQ_READ_TIMEOUT", "25"))
 KEY = os.environ["APIKEY"]
 TZ = ZoneInfo("Africa/Cairo")
 
@@ -42,7 +45,7 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def iso(dt: datetime) -> str:
+def iso(dt) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -61,7 +64,7 @@ def fetch(kickoff_from: datetime, kickoff_to: datetime) -> list:
     ]
     url = API + "?" + urllib.parse.urlencode(params, safe="(),.:-")
     req = urllib.request.Request(url, headers={"apikey": KEY, "accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=READ_TIMEOUT) as r:
         rows = json.loads(r.read())
     if not isinstance(rows, list):
         raise RuntimeError("response is not a list")
@@ -107,6 +110,7 @@ def main() -> int:
         except Exception:
             rebuild = True
 
+    mode = "unknown"
     try:
         if rebuild:
             rows = fetch(day_start_cairo(-1), day_start_cairo(2))
@@ -117,7 +121,9 @@ def main() -> int:
             mode = "incremental"
     except Exception as exc:
         print(f"read failed ({mode}): {exc} -- board.json untouched", file=sys.stderr)
-        return 0
+        # A read failure means the mirror did NOT update. That is a real failure, not a
+        # no-op: the run must be visible, and board.json must stay exactly as it was.
+        return 1
 
     if rebuild:
         merged = {row["match_id"]: row for row in rows}

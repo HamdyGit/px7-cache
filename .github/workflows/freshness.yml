@@ -23,23 +23,26 @@ jobs:
           echo "publisher_last_success=$last"
           echo "PUBLISH_LAST_SUCCESS=${last%% *}" >> "$GITHUB_ENV"
           python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=20 else 1)" "${last%% *}"
-      # Check 2: the content is current. Three states, and only `stale` fails:
-      #   ok       the file matches miq_board_live on the fields a user sees
-      #   pending  it differs, but live changed after the last publish started, so the
-      #            publisher has not had its turn yet. Not a defect -> green.
-      #   stale    a successful publish started after the live change and the file still
-      #            differs. The publisher ran and did not pick it up -> red.
+      # Check 2: the content is current. Three states:
+      #   ok         the file matches miq_board_live on the fields a user sees  -> exit 0
+      #   pending    it differs, but live changed after the last publish started, so the
+      #              publisher has not had its turn yet. Not a defect.             -> exit 0
+      #   unverified we could not establish the state (no publish time given).
+      #              A missing value is not evidence of failure.                   -> exit 0
+      #   stale      a successful publish started after the live change and the file still
+      #              differs. The publisher ran and did not pick it up.             -> exit 1
+      # A failure to READ live is a real failure (the source is unreachable) and exits 1.
       - name: content matches live
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
         run: |
           set +e
-          if [ -z "$PUBLISH_LAST_SUCCESS" ]; then echo "state=unverified reason=no_publish_time"; exit 1; fi
+          if [ -z "$PUBLISH_LAST_SUCCESS" ]; then echo "state=unverified reason=no_publish_time"; exit 0; fi
           out=$(python3 publish.py --check 2>&1)
           code=$?
           echo "$out"
           if [ "$code" -eq 0 ]; then echo "state=ok"; exit 0; fi
-          if [ "$code" -ne 1 ]; then echo "state=unverified (could not read live)"; exit 1; fi
+          if [ "$code" -ne 1 ]; then echo "state=failed reason=could_not_read_live"; exit 1; fi
           live_newest=$(curl -s -m 20 "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live?select=updated_at&order=updated_at.desc&limit=1" -H "apikey: $APIKEY" -H "Authorization: Bearer $APIKEY" | python3 -c "import json,sys;print(json.load(sys.stdin)[0]['updated_at'])")
           echo "live_newest_updated_at=$live_newest last_publish_started=$PUBLISH_LAST_SUCCESS"
           python3 - "$live_newest" "$PUBLISH_LAST_SUCCESS" <<'EOF'

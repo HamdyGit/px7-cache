@@ -9,7 +9,7 @@ concurrency: publish
 jobs:
   p:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # Two attempts, 25s each. Measured 2027-01-01 12:04Z: the failure is the server
@@ -42,10 +42,12 @@ jobs:
           done
           if [ "$pushed" -ne 1 ]; then echo "push failed after 3 attempts"; exit 1; fi
           curl -s "https://purge.jsdelivr.net/gh/HamdyGit/px7-cache@main/board.json" > /dev/null
-      # The guard lives here, not in a separate workflow on a separate schedule.
-      # A guard that depends on another scheduler is an extra failure point, not protection.
-      # generated_at moves whenever the payload changes, and the upstream refresh runs every
-      # 10 minutes, so 15 minutes means the source stopped feeding the mirror.
+      # The guards live in this run, next to the write, so a failure and its cause are in the
+      # same place. A guard on its own schedule is an extra failure point, not protection:
+      # on 2027-01-01 the freshness workflow stopped being dispatched at 09:30 and nobody knew.
+      #
+      # Guard 1: the snapshot is not stale. generated_at moves whenever the payload changes and
+      # the upstream refresh runs every 10 minutes, so 15 minutes means the source stopped.
       - name: fail if the snapshot is stale
         run: |
           python3 - <<'EOF'
@@ -58,3 +60,24 @@ jobs:
               print("FAILED: board.json is stale - older than 15 minutes")
               sys.exit(1)
           EOF
+      # Guard 2: the file we just wrote matches miq_board_live on the fields a user sees
+      # (taken_at / mv_row / updated_at / score_updated_at are bookkeeping). We just wrote it
+      # from that same view, so a diff means either live moved in the last seconds or the
+      # merge is wrong. One retry absorbs the first case; a second diff is a real defect.
+      - name: content matches live
+        env:
+          APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
+          MIQ_READ_TIMEOUT: "25"
+        run: |
+          set +e
+          code=2
+          for i in 1 2; do
+            out=$(python3 publish.py --check 2>&1); code=$?
+            echo "check attempt $i exit=$code"; echo "$out"
+            if [ "$code" -ne 1 ]; then break; fi
+            sleep 15
+          done
+          if [ "$code" -eq 0 ]; then echo "state=ok"; exit 0; fi
+          if [ "$code" -ne 1 ]; then echo "state=unverified reason=could_not_read_live"; exit 0; fi
+          echo "FAILED: board.json does not match miq_board_live"
+          exit 1

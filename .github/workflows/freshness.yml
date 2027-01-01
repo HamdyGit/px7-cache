@@ -10,7 +10,7 @@ concurrency: freshness
 jobs:
   f:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       # Check 1: the publisher is alive. A successful publish run in the last 10 minutes.
@@ -21,9 +21,34 @@ jobs:
         run: |
           last=$(gh api "repos/HamdyGit/px7-cache/actions/workflows/publish.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.conclusion=="success")][0] | "\(.created_at) \(.run_number)"')
           echo "publisher_last_success=$last"
+          echo "PUBLISH_LAST_SUCCESS=${last%% *}" >> "$GITHUB_ENV"
           python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=10 else 1)" "${last%% *}"
-      # Check 2: the content is current. Rebuild the payload from miq_board_live and compare
-      # the fields a user sees. taken_at / mv_row / updated_at are bookkeeping and are ignored.
-      # Catches a publisher that runs but writes stale content, and stale content itself.
+      # Check 2: the content is current. Three states, and only `stale` fails:
+      #   ok       the file matches miq_board_live on the fields a user sees
+      #   pending  it differs, but live changed after the last publish started, so the
+      #            publisher has not had its turn yet. Not a defect -> green.
+      #   stale    a successful publish started after the live change and the file still
+      #            differs. The publisher ran and did not pick it up -> red.
       - name: content matches live
-        run: python3 publish.py --check
+        env:
+          APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
+        run: |
+          set +e
+          out=$(python3 publish.py --check 2>&1)
+          code=$?
+          echo "$out"
+          if [ "$code" -eq 0 ]; then echo "state=ok"; exit 0; fi
+          if [ "$code" -ne 1 ]; then echo "state=unverified (could not read live)"; exit 1; fi
+          live_newest=$(curl -s -m 20 "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live?select=updated_at&order=updated_at.desc&limit=1" -H "apikey: $APIKEY" -H "Authorization: Bearer $APIKEY" | python3 -c "import json,sys;print(json.load(sys.stdin)[0]['updated_at'])")
+          echo "live_newest_updated_at=$live_newest last_publish_started=$PUBLISH_LAST_SUCCESS"
+          python3 - "$live_newest" "$PUBLISH_LAST_SUCCESS" <<'EOF'
+          import sys, datetime
+          def p(s):
+              return datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
+          live, last = p(sys.argv[1]), p(sys.argv[2])
+          if live > last:
+              print('state=pending reason=live_changed_after_last_publish')
+              sys.exit(0)
+          print('state=stale reason=publish_ran_after_change_and_file_still_differs')
+          sys.exit(1)
+          EOF

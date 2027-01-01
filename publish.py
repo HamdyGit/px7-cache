@@ -185,7 +185,7 @@ def _kickoff(row: dict) -> datetime:
     return datetime.fromisoformat(str(row["kickoff"]).replace("Z", "+00:00"))
 
 
-SKIP_FIELDS = {"taken_at", "mv_row", "updated_at"}
+SKIP_FIELDS = {"taken_at", "mv_row", "updated_at", "score_updated_at"}
 PRED_FIELDS = {"p_home", "p_draw", "p_away", "model_version", "prediction_basis",
                "model_unavailable_reason", "model_matches_used", "model_information"}
 
@@ -193,8 +193,9 @@ PRED_FIELDS = {"p_home", "p_draw", "p_away", "model_version", "prediction_basis"
 def check() -> int:
     """Read-only: is the published board.json current with miq_board_live?
 
-    Compares only the fields a user sees. taken_at / mv_row / updated_at are
-    bookkeeping and change on every refresh, so they are ignored.
+    Compares only the fields a user sees. taken_at / mv_row / updated_at /
+    score_updated_at are bookkeeping and change on every refresh, so they are
+    ignored.
     Exit 0 = match, 1 = diff, 2 = could not read.
     """
     prev = load_previous()

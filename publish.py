@@ -179,5 +179,65 @@ def _kickoff(row: dict) -> datetime:
     return datetime.fromisoformat(str(row["kickoff"]).replace("Z", "+00:00"))
 
 
+SKIP_FIELDS = {"taken_at", "mv_row", "updated_at"}
+PRED_FIELDS = {"p_home", "p_draw", "p_away", "model_version", "prediction_basis",
+               "model_unavailable_reason", "model_matches_used", "model_information"}
+
+
+def check() -> int:
+    """Read-only: is the published board.json current with miq_board_live?
+
+    Compares only the fields a user sees. taken_at / mv_row / updated_at are
+    bookkeeping and change on every refresh, so they are ignored.
+    Exit 0 = match, 1 = diff, 2 = could not read.
+    """
+    prev = load_previous()
+    if not prev:
+        print("check: no local board.json", file=sys.stderr)
+        return 2
+    now = utcnow()
+    lock_cut = now + timedelta(hours=LOCK_HOURS)
+    try:
+        rows = fetch(lock_cut, day_start_cairo(2))
+    except Exception as exc:
+        print(f"check: read failed: {exc}", file=sys.stderr)
+        return 2
+    merged = {mid: row for mid, row in prev.items() if _kickoff(row) <= lock_cut}
+    for row in rows:
+        merged[row["match_id"]] = row
+    keep_days = {
+        (datetime.now(TZ) + timedelta(days=d)).strftime("%Y-%m-%d") for d in (-1, 0, 1)
+    }
+    merged = {mid: row for mid, row in merged.items() if row.get("day") in keep_days}
+
+    pred = price = other = 0
+    for mid in set(merged) & set(prev):
+        a, b = merged[mid], prev[mid]
+        hit = None
+        for k in set(a) | set(b):
+            if k in SKIP_FIELDS:
+                continue
+            if a.get(k) != b.get(k):
+                hit = k
+                break
+        if hit is None:
+            continue
+        if hit in PRED_FIELDS:
+            pred += 1
+        elif hit.startswith("price") or hit in ("book_count", "price_label"):
+            price += 1
+        else:
+            other += 1
+    only_live = len(set(merged) - set(prev))
+    only_file = len(set(prev) - set(merged))
+    total = pred + price + other + only_live + only_file
+    print(f"match={'yes' if total == 0 else 'no'} rows={len(merged)} "
+          f"prediction_rows_changed={pred} price_rows_changed={price} "
+          f"other_rows_changed={other} only_in_live={only_live} only_in_file={only_file}")
+    return 0 if total == 0 else 1
+
+
 if __name__ == "__main__":
+    if "--check" in sys.argv:
+        sys.exit(check())
     sys.exit(main())

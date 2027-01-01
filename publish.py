@@ -178,9 +178,14 @@ def main() -> int:
         try:
             with open(OUT, encoding="utf-8") as f:
                 old = json.load(f)
-            if old.get("hash") == digest and old.get("row_count") == len(ordered) and not gap:
-                print(f"unchanged: {len(ordered)} rows, hash {digest[:16]}")
-                return 0
+            # Always write, even when the payload is identical. generated_at is the build
+            # clock, and it has to mean "this snapshot was built at T from live" - otherwise
+            # a quiet board (no price moves, no goals) makes the file look stale while the
+            # publisher is perfectly healthy. On 2027-01-01 that produced a false alarm: the
+            # 10:37 run found no change and wrote nothing, so at 10:46 the file read 16m35s
+            # old and the guard fired on a system that was working.
+            if old.get("hash") == digest and old.get("row_count") == len(ordered):
+                print(f"unchanged: {len(ordered)} rows, hash {digest[:16]} - writing anyway")
         except Exception:
             pass
 

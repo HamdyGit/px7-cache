@@ -37,6 +37,7 @@ TZ = ZoneInfo("Africa/Cairo")
 LOCK_HOURS = 3        # prediction + market freeze T-3h
 HORIZON_HOURS = 72    # file covers yesterday, today, tomorrow
 REBUILD_HOURS = 6     # full rebuild cadence
+GAP_MINUTES = int(os.environ.get("MIQ_GAP_MINUTES", "15"))  # see self-heal below
 MIN_ROWS = 50         # below this, treat the read as broken
 OUT = "board.json"
 
@@ -95,12 +96,16 @@ def main() -> int:
     prev = load_previous()
 
     last_rebuild = None
+    last_gen = None
     if os.path.exists(OUT):
         try:
             with open(OUT, encoding="utf-8") as f:
-                last_rebuild = json.load(f).get("rebuilt_at")
+                snap = json.load(f)
+            last_rebuild = snap.get("rebuilt_at")
+            last_gen = snap.get("generated_at")
         except Exception:
             last_rebuild = None
+            last_gen = None
 
     rebuild = True
     if prev and last_rebuild:
@@ -109,6 +114,25 @@ def main() -> int:
             rebuild = age > timedelta(hours=REBUILD_HOURS)
         except Exception:
             rebuild = True
+
+    # Self-heal after a gap. If the previous snapshot is older than GAP_MINUTES the
+    # publisher was not running: on 2027-01-01 the 10:40 dispatch produced no run at all and
+    # the file sat at 16m35s until someone dispatched it by hand. The first run after such a
+    # gap must rebuild from scratch and write even when the content is identical, because
+    # the incremental path only re-reads rows kicking off after now+LOCK_HOURS, so it cannot
+    # pick up what changed while we were down, and skipping an identical write would leave
+    # the app reading an old generated_at.
+    gap = False
+    if last_gen:
+        try:
+            since = now - datetime.fromisoformat(str(last_gen).replace("Z", "+00:00"))
+            gap = since > timedelta(minutes=GAP_MINUTES)
+        except Exception:
+            gap = True
+    else:
+        gap = True
+    if gap:
+        rebuild = True
 
     mode = "unknown"
     try:
@@ -154,7 +178,7 @@ def main() -> int:
         try:
             with open(OUT, encoding="utf-8") as f:
                 old = json.load(f)
-            if old.get("hash") == digest and old.get("row_count") == len(ordered):
+            if old.get("hash") == digest and old.get("row_count") == len(ordered) and not gap:
                 print(f"unchanged: {len(ordered)} rows, hash {digest[:16]}")
                 return 0
         except Exception:
@@ -176,7 +200,7 @@ def main() -> int:
     write_atomic(json.dumps(snap, ensure_ascii=False, separators=(",", ":")))
     print(
         f"{mode}: {len(ordered)} rows, {len(body)} bytes, "
-        f"hash {digest[:16]}, {time.time() - started:.2f}s"
+        f"hash {digest[:16]}, {time.time() - started:.2f}s, gap={gap}"
     )
     return 0
 

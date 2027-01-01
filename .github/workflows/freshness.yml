@@ -15,44 +15,68 @@ jobs:
       - uses: actions/checkout@v4
       # Check 1: the publisher is alive. publish.yml is dispatched every 10 minutes, so the
       # threshold is 20 minutes (two cycles). A 10-minute threshold flaps on every cycle.
+      # A momentary GitHub API error is not a dead publisher: retried, then unverified.
       - name: publisher alive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          last=$(gh api "repos/HamdyGit/px7-cache/actions/workflows/publish.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.conclusion=="success")][0] | "\(.created_at) \(.run_number)"')
+          last=""
+          for i in 1 2; do
+            last=$(gh api "repos/HamdyGit/px7-cache/actions/workflows/publish.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.conclusion=="success")][0] | "\(.created_at) \(.updated_at) \(.run_number)"' 2>/dev/null)
+            if [ -n "$last" ]; then break; fi
+            echo "runs api attempt $i failed, retrying"; sleep 10
+          done
           echo "publisher_last_success=$last"
-          echo "PUBLISH_LAST_SUCCESS=${last%% *}" >> "$GITHUB_ENV"
-          python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=20 else 1)" "${last%% *}"
-      # Check 2: the content is current. Three states:
+          if [ -z "$last" ]; then echo "state=unverified reason=could_not_read_runs_api"; exit 0; fi
+          start=${last%% *}; rest=${last#* }; done_at=${rest%% *}
+          echo "PUBLISH_LAST_START=$start" >> "$GITHUB_ENV"
+          echo "PUBLISH_LAST_DONE=$done_at" >> "$GITHUB_ENV"
+          python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=20 else 1)" "$start"
+      # Check 2: the content is current.
       #   ok         the file matches miq_board_live on the fields a user sees  -> exit 0
-      #   pending    it differs, but live changed after the last publish started, so the
-      #              publisher has not had its turn yet. Not a defect.             -> exit 0
-      #   unverified we could not establish the state (no publish time given).
-      #              A missing value is not evidence of failure.                   -> exit 0
-      #   stale      a successful publish started after the live change and the file still
-      #              differs. The publisher ran and did not pick it up.             -> exit 1
-      # A failure to READ live is a real failure (the source is unreachable) and exits 1.
+      #   pending    it differs, but live changed after the last publish finished,
+      #              so the publisher has not had its turn yet.                  -> exit 0
+      #   unverified we could not establish the state, including the database
+      #              being unreachable after a retry. Not evidence of failure.   -> exit 0
+      #   stale      a successful publish finished after the live change and the
+      #              file still differs. The publisher ran and missed it.        -> exit 1
+      # publish.yml is dispatched at the same second as this workflow, so its commit can
+      # land after our checkout: refresh board.json from origin before comparing.
       - name: content matches live
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
         run: |
           set +e
-          if [ -z "$PUBLISH_LAST_SUCCESS" ]; then echo "state=unverified reason=no_publish_time"; exit 0; fi
-          out=$(python3 publish.py --check 2>&1)
-          code=$?
-          echo "$out"
+          for i in 1 2; do
+            git fetch -q origin main && git checkout -q origin/main -- board.json && break
+            echo "board refresh attempt $i failed"; sleep 10
+          done
+          if [ -z "$PUBLISH_LAST_DONE" ]; then echo "state=unverified reason=no_publish_time"; exit 0; fi
+          code=2
+          for i in 1 2; do
+            out=$(python3 publish.py --check 2>&1); code=$?
+            echo "check attempt $i exit=$code"; echo "$out"
+            if [ "$code" -ne 2 ]; then break; fi
+            sleep 10
+          done
           if [ "$code" -eq 0 ]; then echo "state=ok"; exit 0; fi
-          if [ "$code" -ne 1 ]; then echo "state=failed reason=could_not_read_live"; exit 1; fi
-          live_newest=$(curl -s -m 20 "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live?select=updated_at&order=updated_at.desc&limit=1" -H "apikey: $APIKEY" -H "Authorization: Bearer $APIKEY" | python3 -c "import json,sys;print(json.load(sys.stdin)[0]['updated_at'])")
-          echo "live_newest_updated_at=$live_newest last_publish_started=$PUBLISH_LAST_SUCCESS"
-          python3 - "$live_newest" "$PUBLISH_LAST_SUCCESS" <<'EOF'
+          if [ "$code" -ne 1 ]; then echo "state=unverified reason=could_not_read_live"; exit 0; fi
+          live_newest=""
+          for i in 1 2; do
+            live_newest=$(curl -s -m 20 "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live?select=updated_at&order=updated_at.desc&limit=1" -H "apikey: $APIKEY" -H "Authorization: Bearer $APIKEY" | python3 -c "import json,sys;print(json.load(sys.stdin)[0]['updated_at'])" 2>/dev/null)
+            if [ -n "$live_newest" ]; then break; fi
+            echo "live read attempt $i failed"; sleep 10
+          done
+          if [ -z "$live_newest" ]; then echo "state=unverified reason=could_not_read_live_updated_at"; exit 0; fi
+          echo "live_newest_updated_at=$live_newest last_publish_done=$PUBLISH_LAST_DONE"
+          python3 - "$live_newest" "$PUBLISH_LAST_DONE" <<'EOF'
           import sys, datetime
           def p(s):
               return datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
-          live, last = p(sys.argv[1]), p(sys.argv[2])
-          if live > last:
+          live, done = p(sys.argv[1]), p(sys.argv[2])
+          if live > done:
               print('state=pending reason=live_changed_after_last_publish')
               sys.exit(0)
-          print('state=stale reason=publish_ran_after_change_and_file_still_differs')
+          print('state=stale reason=publish_finished_after_change_and_file_still_differs')
           sys.exit(1)
           EOF

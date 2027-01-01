@@ -42,3 +42,19 @@ jobs:
           done
           if [ "$pushed" -ne 1 ]; then echo "push failed after 3 attempts"; exit 1; fi
           curl -s "https://purge.jsdelivr.net/gh/HamdyGit/px7-cache@main/board.json" > /dev/null
+      # The guard lives here, not in a separate workflow on a separate schedule.
+      # A guard that depends on another scheduler is an extra failure point, not protection.
+      # generated_at moves whenever the payload changes, and the upstream refresh runs every
+      # 10 minutes, so 15 minutes means the source stopped feeding the mirror.
+      - name: fail if the snapshot is stale
+        run: |
+          python3 - <<'EOF'
+          import json, datetime, sys
+          s = json.load(open("board.json"))
+          g = datetime.datetime.fromisoformat(str(s["generated_at"]).replace("Z", "+00:00"))
+          age = (datetime.datetime.now(datetime.timezone.utc) - g).total_seconds() / 60
+          print(f"board_age_minutes={age:.1f} generated_at={s['generated_at']} rows={s.get('row_count')}")
+          if age > 15:
+              print("FAILED: board.json is stale - older than 15 minutes")
+              sys.exit(1)
+          EOF

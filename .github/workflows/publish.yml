@@ -20,15 +20,15 @@ jobs:
       # retry. A failed read leaves board.json exactly as it was - never a partial file.
       - name: build snapshot
         run: |
-          for i in 1 2; do
+          for i in 1 2 3; do
             if python3 publish.py; then exit 0; fi
             echo "publish attempt $i failed"
-            if [ "$i" -lt 2 ]; then sleep 10; fi
+            if [ "$i" -lt 3 ]; then sleep 20; fi
           done
           exit 1
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
-          MIQ_READ_TIMEOUT: "25"
+          MIQ_READ_TIMEOUT: "50"
       # Guard 1 runs BEFORE the push, so a wrong file does not reach the app even for one
       # cycle. It compares the file we just built against miq_board_live on the fields a
       # user sees (taken_at / mv_row / updated_at / score_updated_at are bookkeeping).
@@ -40,7 +40,7 @@ jobs:
       - name: content matches live
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
-          MIQ_READ_TIMEOUT: "25"
+          MIQ_READ_TIMEOUT: "50"
         run: |
           set +e
           code=2

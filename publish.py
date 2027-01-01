@@ -1,64 +1,183 @@
-import json, hashlib, os, urllib.request, datetime
+#!/usr/bin/env python3
+"""Match IQ board publisher (v2).
+
+What changed vs v1
+------------------
+1. ONE request instead of two: a kickoff range replaces the two day= queries.
+2. Narrow hot window: only rows with kickoff > now + LOCK_HOURS are re-read.
+   Everything at or before that is frozen (the prediction and market lock at
+   T-LOCK_HOURS), so it is carried over from the existing board.json.
+3. Full rebuild every REBUILD_HOURS as a safety net (postponed matches,
+   corrected scores, a row that was missed).
+4. Atomic write (tmp + os.replace) and last-good retention: on any failure or
+   a suspiciously small result, board.json is left untouched.
+5. Skip when nothing changed: if the new payload hashes the same as the
+   existing file, nothing is written and the workflow has nothing to commit.
+
+Stale fields: every row keeps its own score_updated_at / price_observed_at, and
+the snapshot keeps generated_at. The app must not label file rows "live".
+"""
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-API = 'https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live'
-KEY = os.environ['APIKEY']
-TZ = ZoneInfo('Africa/Cairo')
+API = "https://alocufhfkozawxvielzd.supabase.co/rest/v1/miq_board_live"
+KEY = os.environ["APIKEY"]
+TZ = ZoneInfo("Africa/Cairo")
 
-def day(off):
-    return (datetime.datetime.now(TZ) + datetime.timedelta(days=off)).strftime('%Y-%m-%d')
+LOCK_HOURS = 3        # prediction + market freeze T-3h
+HORIZON_HOURS = 72    # file covers yesterday, today, tomorrow
+REBUILD_HOURS = 6     # full rebuild cadence
+MIN_ROWS = 50         # below this, treat the read as broken
+OUT = "board.json"
 
-def get(d):
-    url = API + '?select=*&day=eq.' + d + '&limit=1000'
-    req = urllib.request.Request(url, headers={'apikey': KEY, 'accept': 'application/json'})
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def day_start_cairo(offset_days: int) -> datetime:
+    d = (datetime.now(TZ) + timedelta(days=offset_days)).date()
+    return datetime(d.year, d.month, d.day, tzinfo=TZ).astimezone(timezone.utc)
+
+
+def fetch(kickoff_from: datetime, kickoff_to: datetime) -> list:
+    params = [
+        ("select", "*"),
+        ("kickoff", "gte." + iso(kickoff_from)),
+        ("kickoff", "lt." + iso(kickoff_to)),
+        ("order", "kickoff.asc"),
+        ("limit", "3000"),
+    ]
+    url = API + "?" + urllib.parse.urlencode(params, safe="(),.:-")
+    req = urllib.request.Request(url, headers={"apikey": KEY, "accept": "application/json"})
     with urllib.request.urlopen(req, timeout=25) as r:
         rows = json.loads(r.read())
     if not isinstance(rows, list):
-        raise SystemExit('not a list for ' + d)
+        raise RuntimeError("response is not a list")
     return rows
 
-days = [day(0), day(-1)]
-merged = {}
-errors = []
-for d in days:
+
+def load_previous() -> dict:
     try:
-        for row in get(d):
-            merged[row.get('match_id')] = row
-    except Exception as e:
-        errors.append(d + ': ' + str(e))
-
-if len(errors) == len(days):
-    raise SystemExit('origin down, snapshot untouched: ' + '; '.join(errors))
-
-rows = list(merged.values())
-if not rows:
-    raise SystemExit('empty read, snapshot untouched')
-
-# never overwrite a snapshot that is not older than the one we are about to write
-now_dt = datetime.datetime.now(datetime.timezone.utc)
-try:
-    prev = json.load(open('board.json')).get('generated_at')
-except Exception:
-    prev = None
-if prev:
-    try:
-        prev_dt = datetime.datetime.fromisoformat(str(prev).replace('Z', '+00:00'))
+        with open(OUT, encoding="utf-8") as f:
+            snap = json.load(f)
+        return {row["match_id"]: row for row in snap.get("rows", [])}
     except Exception:
-        prev_dt = None
-    if prev_dt is not None and prev_dt >= now_dt:
-        print('skip: published snapshot', prev, 'is not older than this run')
-        raise SystemExit(0)
+        return {}
 
-payload = json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
-now = now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
-snap = {
-    'schema': 1,
-    'generated_at': now,
-    'days': days,
-    'row_count': len(rows),
-    'hash': hashlib.sha256(payload.encode()).hexdigest(),
-    'rows': rows,
-}
-with open('board.json', 'w') as f:
-    json.dump(snap, f, ensure_ascii=False)
-print('rows', len(rows), 'hash', snap['hash'][:16], 'errors', errors)
+
+def write_atomic(payload: str) -> None:
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, OUT)
+
+
+def main() -> int:
+    started = time.time()
+    now = utcnow()
+    prev = load_previous()
+
+    last_rebuild = None
+    if os.path.exists(OUT):
+        try:
+            with open(OUT, encoding="utf-8") as f:
+                last_rebuild = json.load(f).get("rebuilt_at")
+        except Exception:
+            last_rebuild = None
+
+    rebuild = True
+    if prev and last_rebuild:
+        try:
+            age = now - datetime.fromisoformat(str(last_rebuild).replace("Z", "+00:00"))
+            rebuild = age > timedelta(hours=REBUILD_HOURS)
+        except Exception:
+            rebuild = True
+
+    try:
+        if rebuild:
+            rows = fetch(day_start_cairo(-1), day_start_cairo(2))
+            mode = "full"
+        else:
+            hot_from = now + timedelta(hours=LOCK_HOURS)
+            rows = fetch(hot_from, day_start_cairo(2))
+            mode = "incremental"
+    except Exception as exc:
+        print(f"read failed ({mode}): {exc} -- board.json untouched", file=sys.stderr)
+        return 0
+
+    if rebuild:
+        merged = {row["match_id"]: row for row in rows}
+    else:
+        lock_cut = now + timedelta(hours=LOCK_HOURS)
+        merged = {
+            mid: row
+            for mid, row in prev.items()
+            if _kickoff(row) <= lock_cut
+        }
+        for row in rows:
+            merged[row["match_id"]] = row
+
+    keep_days = {
+        (datetime.now(TZ) + timedelta(days=d)).strftime("%Y-%m-%d") for d in (-1, 0, 1)
+    }
+    merged = {mid: row for mid, row in merged.items() if row.get("day") in keep_days}
+
+    if len(merged) < MIN_ROWS:
+        print(f"only {len(merged)} rows -- refusing to write", file=sys.stderr)
+        return 0
+
+    ordered = sorted(merged.values(), key=lambda r: (_kickoff(r), str(r.get("match_id"))))
+    body = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(body.encode()).hexdigest()
+
+    if os.path.exists(OUT):
+        try:
+            with open(OUT, encoding="utf-8") as f:
+                old = json.load(f)
+            if old.get("hash") == digest and old.get("row_count") == len(ordered):
+                print(f"unchanged: {len(ordered)} rows, hash {digest[:16]}")
+                return 0
+        except Exception:
+            pass
+
+    snap = {
+        "schema": 1,
+        "generated_at": iso(now),
+        "rebuilt_at": iso(now) if rebuild else last_rebuild,
+        "days": [
+            (datetime.now(TZ) + timedelta(days=d)).strftime("%Y-%m-%d")
+            for d in (-1, 0, 1)
+        ],
+        "row_count": len(ordered),
+        "hash": digest,
+        "mode": mode,
+        "rows": ordered,
+    }
+    write_atomic(json.dumps(snap, ensure_ascii=False, separators=(",", ":")))
+    print(
+        f"{mode}: {len(ordered)} rows, {len(body)} bytes, "
+        f"hash {digest[:16]}, {time.time() - started:.2f}s"
+    )
+    return 0
+
+
+def _kickoff(row: dict) -> datetime:
+    return datetime.fromisoformat(str(row["kickoff"]).replace("Z", "+00:00"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,8 +13,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      # Check 1: the publisher is alive. A successful publish run in the last 10 minutes.
-      # Catches a dead dispatcher or publisher. Says nothing about the content.
+      # Check 1: the publisher is alive. publish.yml is dispatched every 10 minutes, so the
+      # threshold is 20 minutes (two cycles). A 10-minute threshold flaps on every cycle.
       - name: publisher alive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -22,7 +22,7 @@ jobs:
           last=$(gh api "repos/HamdyGit/px7-cache/actions/workflows/publish.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.conclusion=="success")][0] | "\(.created_at) \(.run_number)"')
           echo "publisher_last_success=$last"
           echo "PUBLISH_LAST_SUCCESS=${last%% *}" >> "$GITHUB_ENV"
-          python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=10 else 1)" "${last%% *}"
+          python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=20 else 1)" "${last%% *}"
       # Check 2: the content is current. Three states, and only `stale` fails:
       #   ok       the file matches miq_board_live on the fields a user sees
       #   pending  it differs, but live changed after the last publish started, so the
@@ -34,6 +34,7 @@ jobs:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
         run: |
           set +e
+          if [ -z "$PUBLISH_LAST_SUCCESS" ]; then echo "state=unverified reason=no_publish_time"; exit 1; fi
           out=$(python3 publish.py --check 2>&1)
           code=$?
           echo "$out"

@@ -12,17 +12,21 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      # Retried: a momentary Supabase or network error should not email a failure.
-      # publish.py leaves board.json untouched on a failed read, so a retry is safe.
+      # Two attempts, 25s each. Measured 2027-01-01 12:04Z: the failure is the server
+      # cancelling the statement at ~44s (57014 statement timeout), and the next attempt
+      # succeeds in 0.85-2.5s. A single longer attempt would wait for the 500 and never
+      # retry. A failed read leaves board.json exactly as it was - never a partial file.
       - name: build snapshot
         run: |
-          for i in 1 2 3; do
-            python3 publish.py && exit 0
-            echo "publish attempt $i failed"; sleep 20
+          for i in 1 2; do
+            if python3 publish.py; then exit 0; fi
+            echo "publish attempt $i failed"
+            if [ "$i" -lt 2 ]; then sleep 10; fi
           done
           exit 1
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
+          MIQ_READ_TIMEOUT: "25"
       - name: commit and push
         run: |
           git config user.name board

@@ -87,7 +87,15 @@ jobs:
             git pull --rebase --autostash -q || true
           done
           if [ "$pushed" -ne 1 ]; then echo "push failed after 3 attempts"; exit 1; fi
-          curl -s "https://purge.jsdelivr.net/gh/HamdyGit/px7-cache@main/board.json" > /dev/null
+          # Purge jsDelivr, but not once and not immediately: right after the push, GitHub's
+          # own edge can still serve the previous commit for a few seconds, so a single
+          # immediate purge makes jsDelivr cache the OLD file for its 12h TTL. That happened
+          # on 2027-01-01 11:06: the app's copy stayed 12 minutes behind while the repo was
+          # current. Three purges, 6s apart, and the last one wins.
+          for i in 1 2 3; do
+            sleep 6
+            curl -s "https://purge.jsdelivr.net/gh/HamdyGit/px7-cache@main/board.json" > /dev/null
+          done
       # Guard 2: the snapshot is not stale. generated_at is the build clock, so this catches
       # "the publisher stopped", not "the content is old" (the guard above does that).
       # The upstream refresh runs every 10 minutes, so 15 minutes means the source stopped.

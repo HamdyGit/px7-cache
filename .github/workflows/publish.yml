@@ -1,7 +1,12 @@
 name: publish
 on:
+  # GitHub's own scheduler is the floor: it runs even when Supabase is down, which is the
+  # case this mirror exists for. 5 minutes is the shortest interval GitHub Actions allows;
+  # anything faster has to come from an external dispatcher, and a dispatcher that lives in
+  # Supabase cannot be relied on during a Supabase outage. The external dispatcher still
+  # fires too; concurrency below serialises them.
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 permissions:
   contents: write
@@ -27,6 +32,40 @@ jobs:
         env:
           APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
           MIQ_READ_TIMEOUT: "25"
+      # Guard 1, and it runs BEFORE the push: a wrong file must never reach the app, even
+      # for one cycle. It compares the file we just built against miq_board_live on the
+      # fields a user sees (taken_at / mv_row / updated_at / score_updated_at are
+      # bookkeeping). A diff means either live moved in the last seconds or the merge is
+      # wrong; one retry absorbs the first case, a second diff is a real defect and the run
+      # fails with nothing committed. Exit 2 (could not read live) does not block: the read
+      # path already succeeded in the build step, so a second failure here is a read fault,
+      # not evidence of a bad file.
+      - name: content matches live
+        env:
+          APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
+          MIQ_READ_TIMEOUT: "25"
+        run: |
+          set +e
+          code=2
+          for i in 1 2; do
+            out=$(python3 publish.py --check 2>&1); code=$?
+            echo "check attempt $i exit=$code"; echo "$out"
+            if [ "$code" -ne 1 ]; then break; fi
+            sleep 15
+          done
+          if [ "$code" -eq 0 ]; then
+            echo "state=ok"
+            echo "content=matches_live" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$code" -ne 1 ]; then
+            echo "state=unverified reason=could_not_read_live"
+            echo "content=unverified (did not block the publish)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "FAILED: board.json does not match miq_board_live - nothing was pushed"
+          echo "content=MISMATCH - publish blocked" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - name: commit and push
         run: |
           git config user.name board
@@ -42,42 +81,23 @@ jobs:
           done
           if [ "$pushed" -ne 1 ]; then echo "push failed after 3 attempts"; exit 1; fi
           curl -s "https://purge.jsdelivr.net/gh/HamdyGit/px7-cache@main/board.json" > /dev/null
-      # The guards live in this run, next to the write, so a failure and its cause are in the
-      # same place. A guard on its own schedule is an extra failure point, not protection:
-      # on 2027-01-01 the freshness workflow stopped being dispatched at 09:30 and nobody knew.
-      #
-      # Guard 1: the snapshot is not stale. generated_at moves whenever the payload changes and
-      # the upstream refresh runs every 10 minutes, so 15 minutes means the source stopped.
+      # Guard 2: the snapshot is not stale. generated_at is the build clock, so this catches
+      # "the publisher stopped", not "the content is old" (the guard above does that).
+      # The upstream refresh runs every 10 minutes, so 15 minutes means the source stopped.
+      # It runs after the push on purpose: a stale-but-readable file still beats the older
+      # one already published, and this is an alarm about the source, not a reason to block.
       - name: fail if the snapshot is stale
         run: |
           python3 - <<'EOF'
-          import json, datetime, sys
+          import json, datetime, sys, os
           s = json.load(open("board.json"))
           g = datetime.datetime.fromisoformat(str(s["generated_at"]).replace("Z", "+00:00"))
           age = (datetime.datetime.now(datetime.timezone.utc) - g).total_seconds() / 60
           print(f"board_age_minutes={age:.1f} generated_at={s['generated_at']} rows={s.get('row_count')}")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(
+              f"age_minutes={age:.1f} rows={s.get('row_count')} generated_at={s['generated_at']}
+")
           if age > 15:
               print("FAILED: board.json is stale - older than 15 minutes")
               sys.exit(1)
           EOF
-      # Guard 2: the file we just wrote matches miq_board_live on the fields a user sees
-      # (taken_at / mv_row / updated_at / score_updated_at are bookkeeping). We just wrote it
-      # from that same view, so a diff means either live moved in the last seconds or the
-      # merge is wrong. One retry absorbs the first case; a second diff is a real defect.
-      - name: content matches live
-        env:
-          APIKEY: sb_publishable_Xi8IDzYQW9tnF8OvVvT_vg_yNvU9WlR
-          MIQ_READ_TIMEOUT: "25"
-        run: |
-          set +e
-          code=2
-          for i in 1 2; do
-            out=$(python3 publish.py --check 2>&1); code=$?
-            echo "check attempt $i exit=$code"; echo "$out"
-            if [ "$code" -ne 1 ]; then break; fi
-            sleep 15
-          done
-          if [ "$code" -eq 0 ]; then echo "state=ok"; exit 0; fi
-          if [ "$code" -ne 1 ]; then echo "state=unverified reason=could_not_read_live"; exit 0; fi
-          echo "FAILED: board.json does not match miq_board_live"
-          exit 1

@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency: freshness
 jobs:
   f:
@@ -12,6 +13,17 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      - name: fail if board.json is older than 45 minutes
+      # Check 1: the publisher is alive. A successful publish run in the last 10 minutes.
+      # Catches a dead dispatcher or publisher. Says nothing about the content.
+      - name: publisher alive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -c "import json,datetime;s=json.load(open('board.json'));g=str(s['generated_at']).replace('Z','+00:00');a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(g)).total_seconds()/60;print('age_minutes',round(a,1));raise SystemExit(0 if a<=45 else 1)"
+          last=$(gh api "repos/HamdyGit/px7-cache/actions/workflows/publish.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.conclusion=="success")][0] | "\(.created_at) \(.run_number)"')
+          echo "publisher_last_success=$last"
+          python3 -c "import sys,datetime; t=sys.argv[1]; a=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(t.replace('Z','+00:00'))).total_seconds()/60; print(f'publisher_age_minutes={a:.1f}'); sys.exit(0 if a<=10 else 1)" "${last%% *}"
+      # Check 2: the content is current. Rebuild the payload from miq_board_live and compare
+      # the fields a user sees. taken_at / mv_row / updated_at are bookkeeping and are ignored.
+      # Catches a publisher that runs but writes stale content, and stale content itself.
+      - name: content matches live
+        run: python3 publish.py --check
